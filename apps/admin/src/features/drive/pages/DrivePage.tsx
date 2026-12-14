@@ -28,17 +28,25 @@ import Space from 'antd/es/space';
 import Table from 'antd/es/table';
 import Tag from 'antd/es/tag';
 import Upload from 'antd/es/upload';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { isAxiosError } from 'axios';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Perm } from '../../../app/guards/Perm';
 import { PERMISSIONS } from '../../../shared/utils/permissions';
 import { driveApi } from '../api/driveApi';
 import { DriveDetailModal } from '../components/DriveDetailModal';
 import { DrivePermissionModal } from '../components/DrivePermissionModal';
-import type { DriveNode, DriveSpace } from '../model/types';
+import type { DriveNode } from '../model/types';
 import './DrivePage.css';
 
 const PART_SIZE = 16 * 1024 * 1024;
+const EMPTY_NODES: DriveNode[] = [];
+
+const driveNodesKey = (spaceId: string) => ['drive', 'nodes', spaceId] as const;
+const driveListingKey = (spaceId: string, parentId: string | null, trash: boolean) =>
+  trash
+    ? ([...driveNodesKey(spaceId), 'trash'] as const)
+    : ([...driveNodesKey(spaceId), 'folder', parentId] as const);
 const MEDIA_EXTENSIONS = new Set(['mp3', 'm4a', 'wav', 'aac', 'ogg', 'mp4', 'mov', 'webm']);
 
 function requiresCloudScan(fileName: string): boolean {
@@ -80,11 +88,9 @@ function formatBytes(value: string | null) {
 
 export function DrivePage() {
   const { checkPermission } = useAuth();
-  const [spaces, setSpaces] = useState<DriveSpace[]>([]);
-  const [spaceId, setSpaceId] = useState<string>();
-  const [nodes, setNodes] = useState<DriveNode[]>([]);
+  const queryClient = useQueryClient();
+  const [selectedSpaceId, setSpaceId] = useState<string>();
   const [path, setPath] = useState<DriveNode[]>([]);
-  const [loading, setLoading] = useState(false);
   const [trash, setTrash] = useState(false);
   const [search, setSearch] = useState('');
   const [uploading, setUploading] = useState<Record<string, number>>({});
@@ -93,34 +99,41 @@ export function DrivePage() {
 
   const parentId = path.at(-1)?.id ?? null;
 
-  const loadNodes = useCallback(async () => {
-    if (!spaceId) return;
-    setLoading(true);
-    try {
+  const spacesQuery = useQuery({
+    queryKey: ['drive', 'spaces'],
+    queryFn: () => driveApi.listSpaces(),
+  });
+  const spaces = spacesQuery.data ?? [];
+  const spaceId = selectedSpaceId ?? spaces[0]?.id;
+
+  const nodesQuery = useQuery({
+    queryKey: driveListingKey(spaceId ?? '', parentId, trash),
+    queryFn: async () => {
       const result = trash
-        ? await driveApi.listTrash(spaceId)
-        : await driveApi.listNodes(spaceId, parentId);
-      setNodes(result.items);
-    } catch {
-      message.error('读取云盘目录失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [parentId, spaceId, trash]);
+        ? await driveApi.listTrash(spaceId!)
+        : await driveApi.listNodes(spaceId!, parentId);
+      return result.items;
+    },
+    enabled: Boolean(spaceId),
+    // Listings change in the background (uploads by others, malware scans).
+    staleTime: 0,
+    placeholderData: keepPreviousData,
+  });
+  const nodes = nodesQuery.data ?? EMPTY_NODES;
+  const loading = nodesQuery.isFetching;
 
   useEffect(() => {
-    driveApi
-      .listSpaces()
-      .then((items) => {
-        setSpaces(items);
-        setSpaceId((current) => current ?? items[0]?.id);
-      })
-      .catch(() => message.error('读取云盘空间失败'));
-  }, []);
+    if (spacesQuery.error) message.error('读取云盘空间失败');
+  }, [spacesQuery.error]);
 
   useEffect(() => {
-    void loadNodes();
-  }, [loadNodes]);
+    if (nodesQuery.error) message.error('读取云盘目录失败');
+  }, [nodesQuery.error]);
+
+  const refreshNodes = (targetSpaceId: string | undefined) =>
+    targetSpaceId
+      ? queryClient.invalidateQueries({ queryKey: driveNodesKey(targetSpaceId) })
+      : Promise.resolve();
 
   const visibleNodes = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -142,7 +155,7 @@ export function DrivePage() {
         if (!spaceId || !name.trim()) throw new Error('请输入文件夹名称');
         await driveApi.createFolder(spaceId, parentId, name.trim());
         message.success('文件夹已创建');
-        await loadNodes();
+        await refreshNodes(spaceId);
       },
     });
   };
@@ -155,7 +168,7 @@ export function DrivePage() {
       onOk: async () => {
         await driveApi.rename(node.id, name.trim());
         message.success('重命名成功');
-        await loadNodes();
+        await refreshNodes(node.spaceId);
       },
     });
   };
@@ -197,7 +210,7 @@ export function DrivePage() {
           ? `${file.name} 已上传，正在后台进行病毒扫描`
           : `${file.name} 上传并校验成功`
       );
-      await loadNodes();
+      await refreshNodes(spaceId);
     } catch (error) {
       if (sessionId) await driveApi.abortUpload(sessionId).catch(() => undefined);
       message.error(uploadErrorMessage(error, file.name));
@@ -250,7 +263,7 @@ export function DrivePage() {
       onOk: async () => {
         await driveApi.move(node.id, destination);
         message.success('移动成功');
-        await loadNodes();
+        await refreshNodes(node.spaceId);
       },
     });
   };
@@ -275,7 +288,7 @@ export function DrivePage() {
             icon: <DeleteOutlined />,
             onClick: async () => {
               await driveApi.trash(node.id);
-              await loadNodes();
+              await refreshNodes(node.spaceId);
             },
           },
         ]
@@ -317,7 +330,7 @@ export function DrivePage() {
                 aria-label="刷新列表"
                 type="text"
                 icon={<ReloadOutlined spin={loading} />}
-                onClick={() => void loadNodes()}
+                onClick={() => void nodesQuery.refetch()}
               />
             </Tooltip>
           </Space>
@@ -466,7 +479,7 @@ export function DrivePage() {
                       <Button
                         onClick={async () => {
                           await driveApi.restore(node.id);
-                          await loadNodes();
+                          await refreshNodes(node.spaceId);
                         }}
                       >
                         恢复
@@ -477,7 +490,7 @@ export function DrivePage() {
                         danger
                         onClick={async () => {
                           await driveApi.purgeTrash(node.id);
-                          await loadNodes();
+                          await refreshNodes(node.spaceId);
                         }}
                       >
                         永久清理
