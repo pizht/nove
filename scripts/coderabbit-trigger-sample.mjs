@@ -7,3 +7,4 @@ export function average(values) {
   return total / values.length;
 }
 // Second commit: starts CI.
+// Third commit: checks deduplication.
